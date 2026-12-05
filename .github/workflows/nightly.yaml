@@ -1,4 +1,3 @@
-
 name: Nightly
 
 on:
@@ -9,57 +8,94 @@ on:
 permissions:
     contents: write
 
+concurrency:
+    group: nightly
+    cancel-in-progress: false
+
+defaults:
+    run:
+        shell: bash
+
 jobs:
     nightly:
         runs-on: ubuntu-latest
 
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
               with:
                   fetch-depth: 0
 
-            - name: Get Go
-              uses: actions/setup-go@v5
-              with:
-                  go-version: stable
-
-            - name: Build
-              run: |
-                  mkdir -p dist
-
-                  GOOS=windows GOARCH=amd64 CGO_ENABLED=0 \
-                    go build -trimpath -ldflags="-s -w" \
-                    -o dist/mkimg-windows-amd64.exe .
-
-                  GOOS=windows GOARCH=arm64 CGO_ENABLED=0 \
-                    go build -trimpath -ldflags="-s -w" \
-                    -o dist/mkimg-windows-arm64.exe .
-
-                  GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
-                    go build -trimpath -ldflags="-s -w" \
-                    -o dist/mkimg-linux-amd64 .
-
-                  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
-                    go build -trimpath -ldflags="-s -w" \
-                    -o dist/mkimg-linux-arm64 .
-
-                  GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 \
-                    go build -trimpath -ldflags="-s -w" \
-                    -o dist/mkimg-macos-amd64 .
-
-                  GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 \
-                    go build -trimpath -ldflags="-s -w" \
-                    -o dist/mkimg-macos-arm64 .
-
-            - name: Release
+            - name: Check for unreleased commits
+              id: check
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  tag="$(date -u +%d_%m_%Y)"
+                  if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] &&
+                     [ -n "$(git tag --points-at HEAD --list '????-??-??*')" ]; then
+                      echo "HEAD is already released, nothing to do."
+                      echo "build=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
 
-                  gh release create "$tag" dist/* \
-                    --title "$(date -u +%d/%m/%Y)" \
-                    --target "$GITHUB_SHA" \
-                    --prerelease \
-                    --latest=false \
-                    --notes "Automated Go build from commit $GITHUB_SHA."
+                  base="$(date -u +%Y-%m-%d)"
+                  tag="$base"
+                  n=2
+                  while gh release view "$tag" >/dev/null 2>&1; do
+                      tag="$base.$n"
+                      n=$((n + 1))
+                  done
+
+                  echo "Releasing $GITHUB_SHA as $tag."
+                  echo "build=true" >> "$GITHUB_OUTPUT"
+                  echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+            - name: Get Go
+              if: steps.check.outputs.build == 'true'
+              uses: actions/setup-go@v7
+              with:
+                  go-version: stable
+
+            - name: Check
+              if: steps.check.outputs.build == 'true'
+              run: |
+                  go mod verify
+                  go vet ./...
+
+            - name: Build
+              if: steps.check.outputs.build == 'true'
+              env:
+                  CGO_ENABLED: 0
+              run: |
+                  mkdir -p dist
+
+                  for target in \
+                      "windows amd64 mkimg-windows-amd64.exe" \
+                      "windows arm64 mkimg-windows-arm64.exe" \
+                      "linux   amd64 mkimg-linux-amd64"       \
+                      "darwin  amd64 mkimg-macos-amd64"       \
+                      "darwin  arm64 mkimg-macos-arm64"       \
+                      "linux   arm64 mkimg-linux-arm64"
+                  do
+                      # shellcheck disable=SC2086 # splitting is the point
+                      set -- $target
+                      echo "::group::$3"
+                      GOOS="$1" GOARCH="$2" \
+                        go build -trimpath -ldflags="-s -w" -o "dist/$3" .
+                      echo "::endgroup::"
+                  done
+
+                  cd dist
+                  sha256sum mkimg-* > SHA256SUMS
+
+            - name: Release
+              if: steps.check.outputs.build == 'true'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ steps.check.outputs.tag }}
+              run: |
+                  gh release create "$TAG" dist/* \
+                    --title "$TAG"               \
+                    --target "$GITHUB_SHA"       \
+                    --prerelease                 \
+                    --latest=false               \
+                    --generate-notes
